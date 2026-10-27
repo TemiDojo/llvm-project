@@ -312,7 +312,6 @@ LLVM_ABI void initializeStackFrameLayoutAnalysisLegacyPass(PassRegistry &);
 LLVM_ABI void initializeStaticDataSplitterLegacyPass(PassRegistry &);
 LLVM_ABI void initializeStackMapLivenessLegacyPass(PassRegistry &);
 LLVM_ABI void initializeStackProtectorPass(PassRegistry &);
-// *added
 LLVM_ABI void initializeVarGuardPass(PassRegistry &);
 LLVM_ABI void initializeStackSafetyGlobalInfoWrapperPassPass(PassRegistry &);
 LLVM_ABI void initializeStackSafetyInfoWrapperPassPass(PassRegistry &);
