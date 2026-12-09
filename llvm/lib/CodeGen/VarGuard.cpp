@@ -4,7 +4,6 @@
 #include "llvm/ADT/Statistic.h"
 #include "llvm/Analysis/BranchProbabilityInfo.h"
 #include "llvm/Analysis/DomTreeUpdater.h"
-#include "llvm/Analysis/LoopInfo.h"
 #include "llvm/Analysis/MemoryLocation.h"
 #include "llvm/Analysis/OptimizationRemarkEmitter.h"
 #include "llvm/CodeGen/Analysis.h"
@@ -160,8 +159,6 @@ PreservedAnalyses VarGuardPass::run(Function &F, FunctionAnalysisManager &FAM) {
   if (TLI->useStackGuardMixFP()) {
     return PreservedAnalyses::all();
   }
-
-  auto &LI = FAM.getResult<LoopAnalysis>(F);
 
   ++NumFunProtected;
 
@@ -739,4 +736,71 @@ BasicBlock *createVarGuardFailBb(Function *F,
 
   B.CreateUnreachable();
   return FailBB;
+}
+
+static bool classifyUses(Value *Ptr, unsigned Obj, AccessMap &Accesses,
+                         SmallPtrSetImpl<Value *> &Visited) {
+
+  bool AllClassified = true;
+
+  // Commonly used: Classify or FailToClassify
+  auto Classify = [Obj](SmallVector<unsigned> &Objects) {
+    if (!is_contained(Objects, Obj)) {
+      Objects.push_back(Obj);
+    }
+  };
+  auto FailToClassify = [&AllClassified]() {
+    AllClassified = false;
+    errs() << "Unclassified used of a protected pointer. The may pointer "
+              "have escaped, so no optimizations can be made.\n";
+  };
+
+  for (Use &U : Ptr->uses()) {
+    auto *I = dyn_cast<Instruction>(U);
+    switch (I->getOpcode()) {
+
+    case Instruction::Load:
+      Classify(Accesses[I].Reads);
+      break;
+
+    case Instruction::Store:
+      if (U.getOperandNo() == StoreInst::getPointerOperandIndex()) {
+        Classify(Accesses[I].Writes);
+      } else {
+        FailToClassify();
+      }
+      break;
+
+    case Instruction::Call:
+    case Instruction::Invoke: {
+      // We want to check before a possible read no matter what
+      Classify(Accesses[I].Reads);
+
+      auto *CB = cast<CallBase>(I);
+      // If the pointer was an argument and it could have been captured...
+      if (!CB->isArgOperand(&U) ||
+          !CB->doesNotCapture(CB->getArgOperandNo(&U))) {
+        FailToClassify();
+      } else {
+        Classify(Accesses[I].Writes);
+      }
+      break;
+    }
+
+    case Instruction::GetElementPtr:
+    case Instruction::PHI:
+    case Instruction::Select:
+      // Recursive call
+      if (Visited.insert(I).second &&
+          !classifyUses(I, Obj, Accesses, Visited)) {
+        AllClassified = false;
+      }
+      break;
+
+    default:
+      FailToClassify();
+      break;
+    }
+  }
+  return AllClassified;
 }
