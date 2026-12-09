@@ -38,6 +38,8 @@
 using namespace llvm;
 
 #define DEBUG_TYPE "var-guard" // defines the preprocessor macro
+#define VARGUARD_VISITED_SET_SIZE                                              \
+  16 // how many pointers the set can hold before using the heap
 
 STATISTIC(NumFunProtected, "Number of functions protected");
 STATISTIC(NumAddrTaken,
@@ -56,17 +58,17 @@ struct Access {
   SmallVector<unsigned int> Writes;
 };
 
-using VarGuardSlotMap = SmallVector<VarGuardSlot>;
+using VarGuardStackLayout = SmallVector<VarGuardSlot>;
 
 using AccessMap = DenseMap<Instruction *, Access>;
 
 using CanarySet = std::set<unsigned int>;
 } // namespace
 
-static VarGuardSlotMap insertVarGuards(const TargetLowering &TLI,
-                                       const LibcallLoweringInfo &Libcalls,
-                                       Function *F, DomTreeUpdater *DTU,
-                                       bool &HasPrologue, bool &HasIRCheck);
+static VarGuardStackLayout insertVarGuards(const TargetLowering &TLI,
+                                           const LibcallLoweringInfo &Libcalls,
+                                           Function *F, DomTreeUpdater *DTU,
+                                           bool &HasPrologue, bool &HasIRCheck);
 static BasicBlock *createVarGuardFailBb(Function *F,
                                         const LibcallLoweringInfo &Libcalls);
 /*
@@ -87,7 +89,8 @@ recordChecks(Function *F, unsigned NumCanaries, const AccessMap &Accesses,
              SmallVectorImpl<std::pair<Instruction *, unsigned>> &Checks);
 static bool insertChecks(const TargetLowering &TLI,
                          const LibcallLoweringInfo &Libcalls, Function *F,
-                         DomTreeUpdater *DTU, const VarGuardSlotMap &SlotMap);
+                         DomTreeUpdater *DTU,
+                         const VarGuardStackLayout &VGStackLayout);
 static bool insertCheckBeforeRead(const TargetLowering &TLI,
                                   const LibcallLoweringInfo &LibCalls,
                                   Function *F, DomTreeUpdater *DTU,
@@ -166,12 +169,12 @@ PreservedAnalyses VarGuardPass::run(Function &F, FunctionAnalysisManager &FAM) {
   ++NumFunProtected;
 
   errs() << "calling insert varguards\n";
-  VarGuardSlotMap SlotMap =
+  VarGuardStackLayout VGStackLayout =
       insertVarGuards(*TLI, Libcalls, &F, DT ? &DTU : nullptr, Info.HasPrologue,
                       Info.HasIRCheck);
 
   errs() << "calling insert checks\n";
-  // insertChecks(*TLI, Libcalls, &F, DT ? &DTU : nullptr, SlotMap);
+  // insertChecks(*TLI, Libcalls, &F, DT ? &DTU : nullptr, VGStackLayout);
 
   PreservedAnalyses PA;
   PA.preserve<VarGuardLayoutAnalysis>();
@@ -518,15 +521,15 @@ static bool wrapAllocaWithVarGuardStruct(const TargetLowering &TLI,
   return true;
 }
 
-VarGuardSlotMap insertVarGuards(const TargetLowering &TLI,
-                                const LibcallLoweringInfo &Libcalls,
-                                Function *F, DomTreeUpdater *DTU,
-                                bool &HasPrologue, bool &HasIRCheck) {
+VarGuardStackLayout insertVarGuards(const TargetLowering &TLI,
+                                    const LibcallLoweringInfo &Libcalls,
+                                    Function *F, DomTreeUpdater *DTU,
+                                    bool &HasPrologue, bool &HasIRCheck) {
   LLVMContext &Ctx = F->getContext();
   SmallVector<Type *> StructVec{};
   SmallVector<AllocaInst *> AllocVec{};
   IRBuilder<> B(&F->getEntryBlock().front());
-  VarGuardSlotMap SlotMap;
+  VarGuardStackLayout VGStackLayout;
 
   // Collect all the allocas and make slots in the struct
   for (BasicBlock &BB : llvm::make_early_inc_range(*F)) {
@@ -544,7 +547,7 @@ VarGuardSlotMap insertVarGuards(const TargetLowering &TLI,
   }
 
   if (AllocVec.empty())
-    return SlotMap;
+    return VGStackLayout;
 
   // Make the struct that holds the variables and canaries
   ArrayRef<Type *> ElemTys(StructVec);
@@ -556,7 +559,7 @@ VarGuardSlotMap insertVarGuards(const TargetLowering &TLI,
   // Get the canary
   Value *GuardPtr = TLI.getIRStackGuard(B, Libcalls);
   if (!GuardPtr) {
-    return SlotMap;
+    return VGStackLayout;
   }
 
   // For every alloca, place its pointer and canary into slots in the struct
@@ -576,10 +579,10 @@ VarGuardSlotMap insertVarGuards(const TargetLowering &TLI,
     Value *Guardslot = B.CreateLoad(B.getPtrTy(), GuardPtr, true, "VarGuard");
     B.CreateStore(Guardslot, Vc, true);
 
-    SlotMap.push_back({Va, Vc});
+    VGStackLayout.push_back({Va, Vc});
   }
 
-  return SlotMap;
+  return VGStackLayout;
 }
 
 static bool visitUsesAndInsertChecks(const TargetLowering &TLI,
@@ -684,12 +687,78 @@ static bool visitUsesAndInsertChecks(const TargetLowering &TLI,
   return Changed;
 }
 
+// DEBUG: Print out each instruction's reads and writes in program order
+static void printAccesses(Function *F, const AccessMap &Accesses) {
+  for (BasicBlock &BB : *F) {
+    for (Instruction &I : BB) {
+      auto It = Accesses.find(&I);
+      if (It == Accesses.end())
+        continue;
+      errs() << "reads:";
+      for (unsigned Obj : It->second.Reads)
+        errs() << " " << Obj;
+      errs() << "  writes:";
+      for (unsigned Obj : It->second.Writes)
+        errs() << " " << Obj;
+      errs() << "  |" << I << "\n";
+    }
+  }
+}
+
 static bool insertChecks(const TargetLowering &TLI,
                          const LibcallLoweringInfo &Libcalls, Function *F,
-                         DomTreeUpdater *DTU, const VarGuardSlotMap &SlotMap) {
+                         DomTreeUpdater *DTU,
+                         const VarGuardStackLayout &VGStackLayout) {
+  AccessMap Accesses;
+  bool AllClassified = true;
 
-  bool Changed = false;
+  for (unsigned StackObj = 0; StackObj < VGStackLayout.size(); StackObj++) {
+    SmallPtrSet<Value *, VARGUARD_VISITED_SET_SIZE> Visited;
+
+    // Classify checks
+    if (!classifyUses(VGStackLayout[StackObj].Object, StackObj, Accesses,
+                      Visited)) {
+      AllClassified = false;
+    }
+  }
+
+  // DEBUG
+  errs() << "all classified: " << AllClassified << "\n";
+  printAccesses(F, Accesses);
+
+  // Record checks
+  SmallVector<std::pair<Instruction *, unsigned>> Checks;
+  if (AllClassified) {
+    // Optimized path
+    recordChecks(F, VGStackLayout.size(), Accesses, Checks);
+  } else {
+    // Non-Optimized path: Insert checks before every read
+    for (BasicBlock &BB : *F) {
+      for (Instruction &I : BB) {
+
+        auto InstructionAccesses = Accesses.find(&I);
+        if (InstructionAccesses == Accesses.end()) {
+          continue;
+        }
+        const Access &Inst = InstructionAccesses->second;
+
+        for (unsigned StackObj : Inst.Reads) {
+          Checks.push_back({&I, StackObj - 1});
+        }
+      }
+    }
+  }
+
+  // DEBUG
+  for (auto [Before, Canary] : Checks) {
+    errs() << "check canary " << Canary << "bfore: " << *Before << "\n";
+  }
+
+  // Insert checks
+  // TODO: Implement
+
   /*
+  bool Changed = false;
   BasicBlock *FailBB = nullptr;
 
   errs() << "looping through slotMap\n";
@@ -701,8 +770,9 @@ static bool insertChecks(const TargetLowering &TLI,
     Changed |=
         visitUsesAndInsertChecks(TLI, Libcalls, F, DTU, I, GuardStore, FailBB);
   }
-  */
+
   return Changed;
+  */
 }
 
 // This creates the failure block
