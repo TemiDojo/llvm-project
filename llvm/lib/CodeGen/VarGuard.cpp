@@ -174,7 +174,7 @@ PreservedAnalyses VarGuardPass::run(Function &F, FunctionAnalysisManager &FAM) {
                       Info.HasIRCheck);
 
   errs() << "calling insert checks\n";
-  // insertChecks(*TLI, Libcalls, &F, DT ? &DTU : nullptr, VGStackLayout);
+  insertChecks(*TLI, Libcalls, &F, DT ? &DTU : nullptr, VGStackLayout);
 
   PreservedAnalyses PA;
   PA.preserve<VarGuardLayoutAnalysis>();
@@ -731,6 +731,7 @@ static bool insertChecks(const TargetLowering &TLI,
   if (AllClassified) {
     // Optimized path
     recordChecks(F, VGStackLayout.size(), Accesses, Checks);
+    errs() << "recorded checks\n";
   } else {
     // Non-Optimized path: Insert checks before every read
     for (BasicBlock &BB : *F) {
@@ -751,11 +752,12 @@ static bool insertChecks(const TargetLowering &TLI,
 
   // DEBUG
   for (auto [Before, Canary] : Checks) {
-    errs() << "check canary " << Canary << "bfore: " << *Before << "\n";
+    errs() << "check canary " << Canary << " before:" << *Before << "\n";
   }
 
   // Insert checks
   // TODO: Implement
+  return true;
 
   /*
   bool Changed = false;
@@ -825,12 +827,12 @@ static bool classifyUses(Value *Ptr, unsigned StackObj, AccessMap &Accesses,
   };
   auto FailToClassify = [&AllClassified]() {
     AllClassified = false;
-    errs() << "Unclassified used of a protected pointer. The may pointer "
+    errs() << "Unclassified use of a protected pointer. The pointer may "
               "have escaped, so no optimizations can be made.\n";
   };
 
   for (Use &U : Ptr->uses()) {
-    auto *I = dyn_cast<Instruction>(U);
+    auto *I = dyn_cast<Instruction>(U.getUser());
     switch (I->getOpcode()) {
 
     case Instruction::Load:
@@ -898,7 +900,7 @@ initializeCanarySet(BasicBlock *BB,
 
     // If the predecessor block doesn't have a CanarySet...
     if (PredecessorBlock == End.end()) {
-      return CanarySet(); // {}
+      continue;
     }
 
     // The CanarySet of a BB = the intersection of its predecessors
@@ -912,6 +914,8 @@ recordChecks(Function *F, unsigned NumCanaries, const AccessMap &Accesses,
              SmallVectorImpl<std::pair<Instruction *, unsigned>> &Checks) {
   DenseMap<BasicBlock *, CanarySet> End;
   ReversePostOrderTraversal<Function *> RPOT(F);
+
+  // TODO: Fix the bug in this function
 
   for (BasicBlock *BB : RPOT) {
     CanarySet Tracked = initializeCanarySet(BB, End, NumCanaries);
