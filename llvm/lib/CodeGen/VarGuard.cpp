@@ -4,6 +4,7 @@
 #include "llvm/ADT/Statistic.h"
 #include "llvm/Analysis/BranchProbabilityInfo.h"
 #include "llvm/Analysis/DomTreeUpdater.h"
+#include "llvm/Analysis/LoopInfo.h"
 #include "llvm/Analysis/MemoryLocation.h"
 #include "llvm/Analysis/OptimizationRemarkEmitter.h"
 #include "llvm/CodeGen/Analysis.h"
@@ -42,22 +43,54 @@ STATISTIC(NumAddrTaken,
           "Number of local variables that have their address taken");
 // STATISTIC(NumVarProtected, "Number of variables protected");
 
-using VarGuardSlotMap = DenseMap<Value *, Value *>;
+namespace {
 
-VarGuardSlotMap insertVarGuards(const TargetLowering &TLI,
-                                const LibcallLoweringInfo &Libcalls,
-                                Function *F, DomTreeUpdater *DTU,
-                                bool &HasPrologue, bool &HasIRCheck);
+struct VarGuardSlot {
+  Value *Object;
+  Value *Canary;
+};
+
+struct Access {
+  SmallVector<unsigned int> Reads;
+  SmallVector<unsigned int> Writes;
+};
+
+using VarGuardSlotMap = SmallVector<VarGuardSlot>;
+
+using AccessMap = DenseMap<Instruction *, Access>;
+
+using CanarySet = std::set<unsigned int>;
+} // namespace
+
+static VarGuardSlotMap insertVarGuards(const TargetLowering &TLI,
+                                       const LibcallLoweringInfo &Libcalls,
+                                       Function *F, DomTreeUpdater *DTU,
+                                       bool &HasPrologue, bool &HasIRCheck);
 static BasicBlock *createVarGuardFailBb(Function *F,
                                         const LibcallLoweringInfo &Libcalls);
-static bool insertChecks(const TargetLowering &TLI,
-                         const LibcallLoweringInfo &Libcalls, Function *F,
-                         DomTreeUpdater *DTU, const VarGuardSlotMap &SlotMap);
+/*
 static bool visitUsesAndInsertChecks(const TargetLowering &TLI,
                                      const LibcallLoweringInfo &Libcalls,
                                      Function *F, DomTreeUpdater *DTU,
                                      Instruction *Ins, Value *VGslot,
                                      BasicBlock *&Fb);
+*/
+static bool classifyUses(Value *Ptr, unsigned Obj, AccessMap &Accesses,
+                         SmallPtrSetImpl<Value *> &Visited);
+static CanarySet
+intializeCanarySet(BasicBlock *BB, const DenseMap<BasicBlock *, CanarySet> &End,
+                   unsigned NumCanaries);
+static void
+recordChecks(Function *F, unsigned NumCanaries, const AccessMap &Accesses,
+             SmallVectorImpl<std::pair<Instruction *, unsigned>> &Checks);
+static bool insertChecks(const TargetLowering &TLI,
+                         const LibcallLoweringInfo &Libcalls, Function *F,
+                         DomTreeUpdater *DTU, const VarGuardSlotMap &SlotMap);
+static bool insertCheckBeforeRead(const TargetLowering &TLI,
+                                  const LibcallLoweringInfo &LibCalls,
+                                  Function *F, DomTreeUpdater *DTU,
+                                  Instruction *Before, Value *Canary,
+                                  BasicBlock *&FailBB);
 
 void VarGuardLayoutInfo::copyToVGMachineFrameInfo(MachineFrameInfo &MFI) const {
   if (Layout.empty())
@@ -127,6 +160,8 @@ PreservedAnalyses VarGuardPass::run(Function &F, FunctionAnalysisManager &FAM) {
   if (TLI->useStackGuardMixFP()) {
     return PreservedAnalyses::all();
   }
+
+  auto &LI = FAM.getResult<LoopAnalysis>(F);
 
   ++NumFunProtected;
 
@@ -541,7 +576,7 @@ VarGuardSlotMap insertVarGuards(const TargetLowering &TLI,
     Value *Guardslot = B.CreateLoad(B.getPtrTy(), GuardPtr, true, "VarGuard");
     B.CreateStore(Guardslot, Vc, true);
 
-    SlotMap[Va] = Vc;
+    SlotMap.push_back({Va, Vc});
   }
 
   return SlotMap;
@@ -569,7 +604,6 @@ static bool visitUsesAndInsertChecks(const TargetLowering &TLI,
 
     errs() << "done creating FailBB\n";
     switch (I->getOpcode()) {
-    /*
     case Instruction::Store: {
       auto *SI = cast<StoreInst>(I);
 
@@ -607,7 +641,7 @@ static bool visitUsesAndInsertChecks(const TargetLowering &TLI,
       Changed |= true;
       break;
     }
-    */
+    /*
     case Instruction::Load: {
       auto *LI = cast<LoadInst>(I);
       IRBuilder<> B(LI);
@@ -638,7 +672,7 @@ static bool visitUsesAndInsertChecks(const TargetLowering &TLI,
       BI->swapSuccessors();
       Changed = true;
       break;
-    }
+    }*/
     case Instruction::GetElementPtr:
       Changed |= visitUsesAndInsertChecks(TLI, Libcalls, F, DTU, I, VGslot, Fb);
       break;
