@@ -1,5 +1,7 @@
 #include "llvm/CodeGen/VarGuard.h"
 #include "llvm-c/Core.h"
+#include "llvm/ADT/PostOrderIterator.h"
+#include "llvm/ADT/SetOperations.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/Statistic.h"
 #include "llvm/Analysis/BranchProbabilityInfo.h"
@@ -74,7 +76,7 @@ static bool visitUsesAndInsertChecks(const TargetLowering &TLI,
                                      Instruction *Ins, Value *VGslot,
                                      BasicBlock *&Fb);
 */
-static bool classifyUses(Value *Ptr, unsigned Obj, AccessMap &Accesses,
+static bool classifyUses(Value *Ptr, unsigned StackObj, AccessMap &Accesses,
                          SmallPtrSetImpl<Value *> &Visited);
 static CanarySet
 initializeCanarySet(BasicBlock *BB,
@@ -740,15 +742,15 @@ BasicBlock *createVarGuardFailBb(Function *F,
   return FailBB;
 }
 
-static bool classifyUses(Value *Ptr, unsigned Obj, AccessMap &Accesses,
+static bool classifyUses(Value *Ptr, unsigned StackObj, AccessMap &Accesses,
                          SmallPtrSetImpl<Value *> &Visited) {
 
   bool AllClassified = true;
 
   // Commonly used: Classify or FailToClassify
-  auto Classify = [Obj](SmallVector<unsigned> &Objects) {
-    if (!is_contained(Objects, Obj)) {
-      Objects.push_back(Obj);
+  auto Classify = [StackObj](SmallVector<unsigned> &Objects) {
+    if (!is_contained(Objects, StackObj)) {
+      Objects.push_back(StackObj);
     }
   };
   auto FailToClassify = [&AllClassified]() {
@@ -794,7 +796,7 @@ static bool classifyUses(Value *Ptr, unsigned Obj, AccessMap &Accesses,
     case Instruction::Select: {
       // Recursive call
       if ((Visited.insert(I).second) &&
-          !classifyUses(I, Obj, Accesses, Visited)) {
+          !classifyUses(I, StackObj, Accesses, Visited)) {
         AllClassified = false;
       }
       break;
@@ -806,4 +808,73 @@ static bool classifyUses(Value *Ptr, unsigned Obj, AccessMap &Accesses,
     }
   }
   return AllClassified;
+}
+
+static CanarySet
+initializeCanarySet(BasicBlock *BB,
+                    const DenseMap<BasicBlock *, CanarySet> &End,
+                    unsigned NumCanaries) {
+  CanarySet Tracked;
+  for (unsigned C = 0; C < NumCanaries; C++) {
+    Tracked.insert(C);
+  }
+
+  if (BB->isEntryBlock()) {
+    return Tracked;
+  }
+
+  for (BasicBlock *P : predecessors(BB)) {
+    auto PredecessorBlock = End.find(P);
+
+    // If the predecessor block doesn't have a CanarySet...
+    if (PredecessorBlock == End.end()) {
+      return CanarySet(); // {}
+    }
+
+    // The CanarySet of a BB = the intersection of its predecessors
+    set_intersect(Tracked, PredecessorBlock->second);
+  }
+  return Tracked;
+}
+
+static void
+recordChecks(Function *F, unsigned NumCanaries, const AccessMap &Accesses,
+             SmallVectorImpl<std::pair<Instruction *, unsigned>> &Checks) {
+  DenseMap<BasicBlock *, CanarySet> End;
+  ReversePostOrderTraversal<Function *> RPOT(F);
+
+  for (BasicBlock *BB : RPOT) {
+    CanarySet Tracked = initializeCanarySet(BB, End, NumCanaries);
+
+    for (Instruction &I : *BB) {
+
+      auto InstructionAccesses = Accesses.find(&I);
+      if (InstructionAccesses == Accesses.end()) {
+        continue;
+      }
+      const Access &Inst = InstructionAccesses->second;
+
+      for (unsigned StackObj : Inst.Reads) {
+
+        // The object at the bottom of the stack doesn't need a check
+        if (StackObj == 0) {
+          continue;
+        }
+
+        // Add a check right before a read
+        unsigned Canary = StackObj - 1;
+        if (!Tracked.count(Canary)) {
+          Checks.push_back({&I, Canary});
+        }
+        Tracked.insert(Canary);
+      }
+
+      for (unsigned StackObj : Inst.Writes) {
+        Tracked.erase(Tracked.lower_bound(StackObj), Tracked.end());
+      }
+    }
+
+    // Assign the CanarySet to this BB
+    End[BB] = Tracked;
+  }
 }
