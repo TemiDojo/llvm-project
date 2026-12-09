@@ -77,8 +77,9 @@ static bool visitUsesAndInsertChecks(const TargetLowering &TLI,
 static bool classifyUses(Value *Ptr, unsigned Obj, AccessMap &Accesses,
                          SmallPtrSetImpl<Value *> &Visited);
 static CanarySet
-intializeCanarySet(BasicBlock *BB, const DenseMap<BasicBlock *, CanarySet> &End,
-                   unsigned NumCanaries);
+initializeCanarySet(BasicBlock *BB,
+                    const DenseMap<BasicBlock *, CanarySet> &End,
+                    unsigned NumCanaries);
 static void
 recordChecks(Function *F, unsigned NumCanaries, const AccessMap &Accesses,
              SmallVectorImpl<std::pair<Instruction *, unsigned>> &Checks);
@@ -168,7 +169,7 @@ PreservedAnalyses VarGuardPass::run(Function &F, FunctionAnalysisManager &FAM) {
                       Info.HasIRCheck);
 
   errs() << "calling insert checks\n";
-  insertChecks(*TLI, Libcalls, &F, DT ? &DTU : nullptr, SlotMap);
+  // insertChecks(*TLI, Libcalls, &F, DT ? &DTU : nullptr, SlotMap);
 
   PreservedAnalyses PA;
   PA.preserve<VarGuardLayoutAnalysis>();
@@ -686,6 +687,7 @@ static bool insertChecks(const TargetLowering &TLI,
                          DomTreeUpdater *DTU, const VarGuardSlotMap &SlotMap) {
 
   bool Changed = false;
+  /*
   BasicBlock *FailBB = nullptr;
 
   errs() << "looping through slotMap\n";
@@ -697,7 +699,7 @@ static bool insertChecks(const TargetLowering &TLI,
     Changed |=
         visitUsesAndInsertChecks(TLI, Libcalls, F, DTU, I, GuardStore, FailBB);
   }
-
+  */
   return Changed;
 }
 
@@ -789,13 +791,14 @@ static bool classifyUses(Value *Ptr, unsigned Obj, AccessMap &Accesses,
 
     case Instruction::GetElementPtr:
     case Instruction::PHI:
-    case Instruction::Select:
+    case Instruction::Select: {
       // Recursive call
-      if (Visited.insert(I).second &&
+      if ((Visited.insert(I).second) &&
           !classifyUses(I, Obj, Accesses, Visited)) {
         AllClassified = false;
       }
       break;
+    }
 
     default:
       FailToClassify();
