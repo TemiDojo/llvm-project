@@ -915,40 +915,48 @@ recordChecks(Function *F, unsigned NumCanaries, const AccessMap &Accesses,
   DenseMap<BasicBlock *, CanarySet> End;
   ReversePostOrderTraversal<Function *> RPOT(F);
 
-  // TODO: Fix the bug in this function
+  bool Changed = true;
 
-  for (BasicBlock *BB : RPOT) {
-    CanarySet Tracked = initializeCanarySet(BB, End, NumCanaries);
+  while (Changed) {
+    Changed = false;
+    Checks.clear();
 
-    for (Instruction &I : *BB) {
+    for (BasicBlock *BB : RPOT) {
+      CanarySet Tracked = initializeCanarySet(BB, End, NumCanaries);
 
-      auto InstructionAccesses = Accesses.find(&I);
-      if (InstructionAccesses == Accesses.end()) {
-        continue;
-      }
-      const Access &Inst = InstructionAccesses->second;
+      for (Instruction &I : *BB) {
 
-      for (unsigned StackObj : Inst.Reads) {
-
-        // The object at the bottom of the stack doesn't need a check
-        if (StackObj == 0) {
+        auto InstructionAccesses = Accesses.find(&I);
+        if (InstructionAccesses == Accesses.end()) {
           continue;
         }
+        const Access &Inst = InstructionAccesses->second;
 
-        // Add a check right before a read
-        unsigned Canary = StackObj - 1;
-        if (!Tracked.count(Canary)) {
-          Checks.push_back({&I, Canary});
+        for (unsigned StackObj : Inst.Reads) {
+
+          // The object at the bottom of the stack doesn't need a check
+          if (StackObj == 0) {
+            continue;
+          }
+
+          // Add a check right before a read
+          unsigned Canary = StackObj - 1;
+          if (!Tracked.count(Canary)) {
+            Checks.push_back({&I, Canary});
+          }
+          Tracked.insert(Canary);
         }
-        Tracked.insert(Canary);
+
+        for (unsigned StackObj : Inst.Writes) {
+          Tracked.erase(Tracked.lower_bound(StackObj), Tracked.end());
+        }
       }
 
-      for (unsigned StackObj : Inst.Writes) {
-        Tracked.erase(Tracked.lower_bound(StackObj), Tracked.end());
+      // Assign the CanarySet to this BB
+      if (End[BB] != Tracked) {
+        End[BB] = Tracked;
+        Changed = true;
       }
     }
-
-    // Assign the CanarySet to this BB
-    End[BB] = Tracked;
   }
 }
