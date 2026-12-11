@@ -71,13 +71,6 @@ static VarGuardStackLayout insertVarGuards(const TargetLowering &TLI,
                                            bool &HasPrologue, bool &HasIRCheck);
 static BasicBlock *createVarGuardFailBb(Function *F,
                                         const LibcallLoweringInfo &Libcalls);
-/*
-static bool visitUsesAndInsertChecks(const TargetLowering &TLI,
-                                     const LibcallLoweringInfo &Libcalls,
-                                     Function *F, DomTreeUpdater *DTU,
-                                     Instruction *Ins, Value *VGslot,
-                                     BasicBlock *&Fb);
-*/
 static bool classifyUses(Value *Ptr, unsigned StackObj, AccessMap &Accesses,
                          SmallPtrSetImpl<Value *> &Visited);
 static CanarySet
@@ -582,108 +575,6 @@ VarGuardStackLayout insertVarGuards(const TargetLowering &TLI,
   }
 
   return VGStackLayout;
-}
-
-static bool visitUsesAndInsertChecks(const TargetLowering &TLI,
-                                     const LibcallLoweringInfo &Libcalls,
-                                     Function *F, DomTreeUpdater *DTU,
-                                     Instruction *Ins, Value *VGslot,
-                                     BasicBlock *&Fb) {
-
-  auto *M = F->getParent();
-
-  bool Changed = false;
-
-  // Loop over every instruction that "uses" the alloca
-  for (User *U : llvm::make_early_inc_range(Ins->users())) {
-
-    auto *I = dyn_cast<Instruction>(U);
-    if (!I)
-      continue;
-
-    if (!Fb)
-      Fb = createVarGuardFailBb(F, Libcalls);
-
-    errs() << "done creating FailBB\n";
-    switch (I->getOpcode()) {
-    case Instruction::Store: {
-      auto *SI = cast<StoreInst>(I);
-
-      Instruction *CheckLoc = SI->getNextNode();
-      if (!CheckLoc)
-        break;
-      IRBuilder<> B(CheckLoc);
-
-      Value *Guard = getVarGuardValue(TLI, Libcalls, M, B);
-      errs() << "return from getVG check\n";
-      if (!Guard)
-        break;
-
-      errs() << "adding check\n";
-      LoadInst *L12 = B.CreateLoad(B.getPtrTy(), VGslot, true);
-      auto *Cmp = cast<ICmpInst>(B.CreateICmpNE(Guard, L12));
-      auto SuccessProb =
-          BranchProbabilityInfo::getBranchProbStackProtector(true);
-      auto FailureProb =
-          BranchProbabilityInfo::getBranchProbStackProtector(false);
-      MDNode *Weights = MDBuilder(F->getContext())
-                            .createBranchWeights(FailureProb.getNumerator(),
-                                                 SuccessProb.getNumerator());
-      // Split after the store
-      SplitBlockAndInsertIfThen(Cmp, CheckLoc, false, Weights, DTU, nullptr,
-                                Fb);
-      auto *BI = cast<CondBrInst>(Cmp->getParent()->getTerminator());
-      BasicBlock *NewBB = BI->getSuccessor(1);
-      NewBB->setName("VG_return");
-      auto *BB = I->getParent();
-      NewBB->moveAfter(BB);
-
-      Cmp->setPredicate(Cmp->getInversePredicate());
-      BI->swapSuccessors();
-      Changed |= true;
-      break;
-    }
-    /*
-    case Instruction::Load: {
-      auto *LI = cast<LoadInst>(I);
-      IRBuilder<> B(LI);
-
-      Value *Guard = getVarGuardValue(TLI, Libcalls, M, B);
-      errs() << "return from getVG check\n";
-      if (!Guard)
-        break;
-
-      errs() << "adding check\n";
-      LoadInst *L12 = B.CreateLoad(B.getPtrTy(), VGslot, true);
-      auto *Cmp = cast<ICmpInst>(B.CreateICmpNE(Guard, L12));
-      auto SuccessProb =
-          BranchProbabilityInfo::getBranchProbStackProtector(true);
-      auto FailureProb =
-          BranchProbabilityInfo::getBranchProbStackProtector(false);
-      MDNode *Weights = MDBuilder(F->getContext())
-                            .createBranchWeights(FailureProb.getNumerator(),
-                                                 SuccessProb.getNumerator());
-      // Split before the load
-      SplitBlockAndInsertIfThen(Cmp, LI, false, Weights, DTU, nullptr, Fb);
-      auto *BB = Cmp->getParent();
-      auto *BI = cast<CondBrInst>(BB->getTerminator());
-      BasicBlock *NewBB = BI->getSuccessor(1);
-      NewBB->setName("VG_return");
-      NewBB->moveAfter(BB);
-      Cmp->setPredicate(Cmp->getInversePredicate());
-      BI->swapSuccessors();
-      Changed = true;
-      break;
-    }*/
-    case Instruction::GetElementPtr:
-      Changed |= visitUsesAndInsertChecks(TLI, Libcalls, F, DTU, I, VGslot, Fb);
-      break;
-    default:
-      Changed |= false;
-      break;
-    }
-  }
-  return Changed;
 }
 
 static bool insertChecks(const TargetLowering &TLI,
