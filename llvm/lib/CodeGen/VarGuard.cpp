@@ -91,11 +91,10 @@ static bool insertChecks(const TargetLowering &TLI,
                          const LibcallLoweringInfo &Libcalls, Function *F,
                          DomTreeUpdater *DTU,
                          const VarGuardStackLayout &VGStackLayout);
-static bool insertCheckBeforeRead(const TargetLowering &TLI,
-                                  const LibcallLoweringInfo &LibCalls,
-                                  Function *F, DomTreeUpdater *DTU,
-                                  Instruction *Before, Value *Canary,
-                                  BasicBlock *&FailBB);
+static void insertCheck(const TargetLowering &TLI,
+                        const LibcallLoweringInfo &LibCalls, Function *F,
+                        DomTreeUpdater *DTU, Instruction *Before, Value *Canary,
+                        BasicBlock *&FailBB);
 
 void VarGuardLayoutInfo::copyToVGMachineFrameInfo(MachineFrameInfo &MFI) const {
   if (Layout.empty())
@@ -756,25 +755,45 @@ static bool insertChecks(const TargetLowering &TLI,
   }
 
   // Insert checks
-  // TODO: Implement
-  return true;
-
-  /*
-  bool Changed = false;
-  BasicBlock *FailBB = nullptr;
-
-  errs() << "looping through slotMap\n";
-  for (auto &Entry : SlotMap) {
-    auto *I = dyn_cast<Instruction>(Entry.first);
-    if (!I)
-      continue;
-    Value *GuardStore = Entry.second;
-    Changed |=
-        visitUsesAndInsertChecks(TLI, Libcalls, F, DTU, I, GuardStore, FailBB);
+  if (Checks.empty()) {
+    return false;
   }
+  BasicBlock *FailBB = createVarGuardFailBb(F, Libcalls);
+  for (auto [InsertPos, Canary] : Checks) {
+    insertCheck(TLI, Libcalls, F, DTU, InsertPos, VGStackLayout[Canary].Canary,
+                FailBB);
+  }
+  return true;
+}
 
-  return Changed;
-  */
+static void insertCheck(const TargetLowering &TLI,
+                        const LibcallLoweringInfo &Libcalls, Function *F,
+                        DomTreeUpdater *DTU, Instruction *I, Value *Canary,
+                        BasicBlock *&FailBB) {
+  auto *M = F->getParent();
+  IRBuilder<> B(I);
+
+  Value *Guard = getVarGuardValue(TLI, Libcalls, M, B);
+  if (!Guard)
+    return;
+
+  errs() << "adding check\n";
+  LoadInst *CanaryValue = B.CreateLoad(B.getPtrTy(), Canary, true);
+  auto *Cmp = cast<ICmpInst>(B.CreateICmpNE(Guard, CanaryValue));
+  auto SuccessProb = BranchProbabilityInfo::getBranchProbStackProtector(true);
+  auto FailureProb = BranchProbabilityInfo::getBranchProbStackProtector(false);
+  MDNode *Weights = MDBuilder(F->getContext())
+                        .createBranchWeights(FailureProb.getNumerator(),
+                                             SuccessProb.getNumerator());
+  // Split before the load
+  SplitBlockAndInsertIfThen(Cmp, I, false, Weights, DTU, nullptr, FailBB);
+  auto *BB = Cmp->getParent();
+  auto *BI = cast<CondBrInst>(BB->getTerminator());
+  BasicBlock *NewBB = BI->getSuccessor(1);
+  NewBB->setName("VG_return");
+  NewBB->moveAfter(BB);
+  Cmp->setPredicate(Cmp->getInversePredicate());
+  BI->swapSuccessors();
 }
 
 // This creates the failure block
@@ -943,8 +962,8 @@ recordChecks(Function *F, unsigned NumCanaries, const AccessMap &Accesses,
           unsigned Canary = StackObj - 1;
           if (!Tracked.count(Canary)) {
             Checks.push_back({&I, Canary});
+            Tracked.insert(Canary);
           }
-          Tracked.insert(Canary);
         }
 
         for (unsigned StackObj : Inst.Writes) {
