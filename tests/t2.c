@@ -50,8 +50,8 @@
 #error "Select a test with -DTEST=<n>, e.g. clang -DTEST=1 t2.c"
 #endif
 
-#if TEST < 1 || TEST > 11
-#error "TEST must be between 1 and 11"
+#if TEST < 1 || TEST > 13
+#error "TEST must be between 1 and 13"
 #endif
 
 #if TEST == 1
@@ -202,6 +202,47 @@ NOINLINE void test11(void) {
     buf2[i] = 'A';
   }
   char c = buf1[0];
+}
+#endif
+
+#if TEST == 12
+// One write, many reads
+// - Expected behaviour: ONE check inserted
+//   at the first read
+// - Expected output: exit 0
+NOINLINE void test12(void) {
+  char buf1[8];
+  char buf2[8];
+  for (int i = 0; i < sizeof(buf1); i++) {
+    buf1[i] = 'A';
+  }
+  char x = buf2[0];
+  char y = buf2[1];
+  char z = buf2[2];
+}
+#endif
+
+#if TEST == 13
+// Write, many reads; write, many reads
+// - Expected behaviour: TWO checks inserted
+//   one before each read that occcurs after
+//   a dangerous write
+NOINLINE void test13(void) {
+  char buf1[8];
+  char buf2[8];
+  for (int i = 0; i < sizeof(buf1); i++) {
+    buf1[i] = 'A';
+  }
+  char x = buf2[0];
+  char y = buf2[1];
+  char z = buf2[2];
+
+  for (int i = 0; i < sizeof(buf1); i++) {
+    buf1[i] = 'A';
+  }
+  char u = buf2[0];
+  char v = buf2[1];
+  char w = buf2[2];
 }
 #endif
 
