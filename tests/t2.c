@@ -50,8 +50,8 @@
 #error "Select a test with -DTEST=<n>, e.g. clang -DTEST=1 t2.c"
 #endif
 
-#if TEST < 1 || TEST > 9
-#error "TEST must be between 1 and 9"
+#if TEST < 1 || TEST > 11
+#error "TEST must be between 1 and 11"
 #endif
 
 #if TEST == 1
@@ -61,8 +61,8 @@
 NOINLINE void test1(void) {
   char buf1[8];
   char buf2[8];
-  for (int i = 0; i <= sizeof(buf2); i++) {
-    buf2[i] = 'A';
+  for (int i = 0; i <= sizeof(buf1); i++) {
+    buf1[i] = 'A';
   }
   char c = buf2[0];
 }
@@ -77,6 +77,7 @@ NOINLINE void test2(void) {
   for (int i = 0; i < sizeof(buf2); i++) {
     buf2[i] = 'A';
   }
+  char c = buf2[0];
 }
 #endif
 
@@ -176,20 +177,45 @@ NOINLINE void test9(void) {
 }
 #endif
 
+#if TEST == 10
+// Classic overflow, but read the other buffer
+// - Last byte of buf2 overflows to buf1,
+//   but only buf1 is read (no overflow detected)
+// - Expected output: exit 0
+NOINLINE void test10(void) {
+  char buf1[8];
+  char buf2[8];
+  for (int i = 0; i <= sizeof(buf1); i++) {
+    buf1[i] = 'A';
+  }
+  char c = buf1[0];
+}
+#endif
+
+#if TEST == 11
+// No overflow, but read the other buffer
+// - Expected output: exit 0
+NOINLINE void test11(void) {
+  char buf1[8];
+  char buf2[8];
+  for (int i = 0; i < sizeof(buf2); i++) {
+    buf2[i] = 'A';
+  }
+  char c = buf1[0];
+}
+#endif
+
 #define CAT(a, b) a##b
 #define XCAT(a, b) CAT(a, b)
 
 int main(void) {
-  test1();
-  /*
-  clock_t start = clock();
+  // clock_t start = clock();
 
   for (int i = 0; i < ITERS; i++) {
     XCAT(test, TEST)(); // expands to testN() when built with -DTEST=N
   }
 
-  clock_t end = clock();
-  double ms = (end - start) * 1000.0 / CLOCKS_PER_SEC;
-  printf("test%d: %d calls, %.3f ms\n", TEST, ITERS, ms);
-  */
+  // clock_t end = clock();
+  // double ms = (end - start) * 1000.0 / CLOCKS_PER_SEC;
+  // printf("test%d: %d calls, %.3f ms\n", TEST, ITERS, ms);
 }
