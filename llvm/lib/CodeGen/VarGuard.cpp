@@ -686,24 +686,6 @@ static bool visitUsesAndInsertChecks(const TargetLowering &TLI,
   return Changed;
 }
 
-// DEBUG: Print out each instruction's reads and writes in program order
-static void printAccesses(Function *F, const AccessMap &Accesses) {
-  for (BasicBlock &BB : *F) {
-    for (Instruction &I : BB) {
-      auto It = Accesses.find(&I);
-      if (It == Accesses.end())
-        continue;
-      errs() << "reads:";
-      for (unsigned Obj : It->second.Reads)
-        errs() << " " << Obj;
-      errs() << "  writes:";
-      for (unsigned Obj : It->second.Writes)
-        errs() << " " << Obj;
-      errs() << "  |" << I << "\n";
-    }
-  }
-}
-
 static bool insertChecks(const TargetLowering &TLI,
                          const LibcallLoweringInfo &Libcalls, Function *F,
                          DomTreeUpdater *DTU,
@@ -720,10 +702,6 @@ static bool insertChecks(const TargetLowering &TLI,
       AllClassified = false;
     }
   }
-
-  // DEBUG
-  errs() << "all classified: " << AllClassified << "\n";
-  printAccesses(F, Accesses);
 
   // Record checks
   SmallVector<std::pair<Instruction *, unsigned>> Checks;
@@ -747,11 +725,6 @@ static bool insertChecks(const TargetLowering &TLI,
         }
       }
     }
-  }
-
-  // DEBUG
-  for (auto [Before, Canary] : Checks) {
-    errs() << "check canary " << Canary << " before:" << *Before << "\n";
   }
 
   // Insert checks
