@@ -476,43 +476,6 @@ static Value *getVarGuardValue(const TargetLoweringBase &TLI,
   return nullptr;
 }
 
-static bool wrapAllocaWithVarGuardStruct(const TargetLowering &TLI,
-                                         const LibcallLoweringInfo &Libcalls,
-                                         Function *F, AllocaInst *OldAI,
-                                         Value *&BufPtr, Value *&CanaryPtr) {
-  LLVMContext &Ctx = F->getContext();
-  IRBuilder<> B(OldAI);
-
-  Type *BufTy = OldAI->getAllocatedType();
-
-  PointerType *CanaryTy = PointerType::getUnqual(Ctx);
-
-  Value *GuardPtr = TLI.getIRStackGuard(B, Libcalls);
-  if (!GuardPtr)
-    return false;
-  StructType *VGStructTy =
-      StructType::create(Ctx, {BufTy, CanaryTy}, "varguard.struct");
-
-  AllocaInst *StructAI = B.CreateAlloca(VGStructTy, nullptr, "varguard.obj");
-
-  CanaryPtr = B.CreateStructGEP(VGStructTy, StructAI, 1, "vg.canary.ptr");
-  BufPtr = B.CreateStructGEP(VGStructTy, StructAI, 0, "vg.buf.ptr");
-
-  Value *Guardslot = B.CreateLoad(B.getPtrTy(), GuardPtr, true, "VarGuard");
-  B.CreateStore(Guardslot, CanaryPtr, true);
-
-  OldAI->replaceUsesWithIf(BufPtr, [](Use &U) -> bool {
-    auto const *const User = U.getUser();
-    if (auto const *const CI = dyn_cast<CallInst>(User)) {
-      return !CI->isLifetimeStartOrEnd();
-    }
-    return true;
-  });
-  OldAI->replaceAllUsesWith(StructAI);
-
-  return true;
-}
-
 VarGuardStackLayout insertVarGuards(const TargetLowering &TLI,
                                     const LibcallLoweringInfo &Libcalls,
                                     Function *F, DomTreeUpdater *DTU,
